@@ -1,6 +1,6 @@
 # 51DDNS OpenWrt client privacy notice
 
-Last updated: 2026-08-06
+Local review candidate, 2026-12-14
 
 This notice describes the data processed by the open-source 51DDNS OpenWrt
 client when it is connected to the commercial 51DDNS service operated by Shake
@@ -19,25 +19,28 @@ The client may send the following data to the 51DDNS control plane:
   connections, plus limited diagnostics needed to troubleshoot failures.
 
 The agent does not scan or upload arbitrary personal files from the router.
-File-management, remote-desktop, SSH, and other remote-access connections are
-created only when configured by the account user. The confidentiality of the
-traffic carried through a tunnel depends on the selected application protocol;
-users should prefer end-to-end encrypted protocols such as HTTPS and SSH.
+The protection of traffic carried through a tunnel depends on the application
+protocol. Use end-to-end encryption such as HTTPS or SSH.
 
 ## Remote configuration and trust
 
-The agent periodically retrieves FRP configuration from `api.51ddns.com`. The
-operator of that service can therefore select the relay endpoint and outbound
-tunnel configuration used by an authenticated device. Users should install and
-enable the client only if they trust the service operator. Stopping the
-`51ddns-agent` service or uninstalling the package stops the managed tunnels.
+The operator chooses relay endpoints and public mappings for requested
+services. The agent checks each requested protocol, numeric IP and port
+against permissions set on the router. It does not send the local permission
+list to the API. The operator can observe which tunnels connect. Grant only
+services you intend to share. Stopping the agent terminates its managed
+tunnels. Losing contact with the control plane can leave existing tunnels
+running until the local offline deadline. See [local permissions](README.md#grant-access-locally).
 
 ## Local storage
 
-The account token, device ID, and installation ID are stored locally under
-`/etc/51ddns` with restricted permissions. Generated FRP configuration and
-non-sensitive status data are stored under `/var/lib/51ddns`, which is temporary
-on OpenWrt and is re-created after a reboot.
+UCI stores the account token and permissions in `/etc/config/51ddns`.
+The service copies the token to `/etc/51ddns/device.token`. Device and
+installation IDs are also stored under `/etc/51ddns`. Protect configuration
+backups, which may include these files. Package removal may leave them on
+disk. The temporary directory `/var/lib/51ddns` contains sensitive runtime
+configuration and local status, including permitted targets in use. Do not
+attach these files to public reports.
 
 ## Purpose, disclosure, and requests
 

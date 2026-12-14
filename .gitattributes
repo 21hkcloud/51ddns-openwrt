@@ -1,0 +1,7 @@
+# Source exports contain only the agent, tests, license and documentation.
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/.github export-ignore
+/assets export-ignore
+/docs export-ignore
+/packages export-ignore

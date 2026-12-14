@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestVersionIsInjectedAtBuildTime(t *testing.T) {
@@ -38,13 +39,15 @@ func TestFetchReturnsSortedRelayConfigurations(t *testing.T) {
 	defer server.Close()
 
 	service := &agent{apiURL: server.URL, deviceToken: "device-token", deviceID: "00000000-0000-4000-8000-000000000001", statusPath: statusPath, httpClient: server.Client()}
-	items, err := service.fetch(context.Background())
+	reply, err := service.fetch(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
+	items := reply.RelayConfigs
 	if len(items) != 2 || items[0].RelayNode != "node-hk1" || items[1].RelayNode != "node-hk2" {
 		t.Fatalf("unexpected relay order: %#v", items)
 	}
+	service.publish(reply.Plan, true, "waiting", decision{}, time.Time{})
 	var status localStatus
 	content, err := os.ReadFile(statusPath)
 	if err != nil {
@@ -65,10 +68,11 @@ func TestFetchLimitsActiveRelaysForConstrainedDevices(t *testing.T) {
 	defer server.Close()
 
 	service := &agent{apiURL: server.URL, deviceToken: "device-token", maxActiveRelays: 1, httpClient: server.Client()}
-	items, err := service.fetch(context.Background())
+	reply, err := service.fetch(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
+	items := reply.RelayConfigs
 	if len(items) != 1 || items[0].RelayNode != "node-hk1" {
 		t.Fatalf("unexpected constrained relay selection: %#v", items)
 	}
@@ -80,10 +84,11 @@ func TestFetchAcceptsLegacyConfiguration(t *testing.T) {
 	}))
 	defer server.Close()
 	service := &agent{apiURL: server.URL, deviceToken: "device-token", httpClient: server.Client()}
-	items, err := service.fetch(context.Background())
+	reply, err := service.fetch(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
+	items := reply.RelayConfigs
 	if len(items) != 1 || items[0].RelayNode != "legacy" || items[0].FRPCTOML != "legacy config" {
 		t.Fatalf("unexpected legacy normalization: %#v", items)
 	}

@@ -16,7 +16,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"runtime"
 	"sort"
@@ -39,6 +38,7 @@ type relayConfiguration struct {
 }
 
 type configuration struct {
+	DeviceID     string               `json:"device_id"`
 	FRPCTOML     string               `json:"frpc_toml"`
 	RelayConfigs []relayConfiguration `json:"relay_configs"`
 	Plan         *planStatus          `json:"plan,omitempty"`
@@ -53,6 +53,7 @@ type planStatus struct {
 }
 
 type localStatus struct {
+	policyStatus
 	DeviceID  string      `json:"device_id"`
 	Online    bool        `json:"online"`
 	Plan      *planStatus `json:"plan,omitempty"`
@@ -60,6 +61,7 @@ type localStatus struct {
 }
 
 type managedProcess struct {
+	path  string
 	relay string
 	cmd   *exec.Cmd
 	done  chan error
@@ -71,6 +73,7 @@ type processExit struct {
 }
 
 type agent struct {
+	policy             policy
 	apiURL             string
 	deviceToken        string
 	deviceID           string
@@ -140,6 +143,14 @@ func load() (*agent, error) {
 	if deviceID != "" && !deviceIDPattern.MatchString(deviceID) {
 		return nil, errors.New("DEVICE_ID or --device-id must be a valid UUID")
 	}
+	origin, err := controlOrigin(*controlURL)
+	if err != nil {
+		return nil, err
+	}
+	local, err := parsePolicy(os.Getenv("LOCAL_FORWARD_ALLOW"), os.Getenv("ALLOW_ROUTER"), os.Getenv("OFFLINE_SECONDS"))
+	if err != nil {
+		return nil, err
+	}
 	installationID, err := loadOrCreateInstallationID(*installationIDFile)
 	if err != nil {
 		return nil, fmt.Errorf("load installation id: %w", err)
@@ -169,7 +180,8 @@ func load() (*agent, error) {
 		maxActiveRelays = parsed
 	}
 	return &agent{
-		apiURL:             strings.TrimRight(*controlURL, "/"),
+		apiURL:             origin,
+		policy:             local,
 		deviceToken:        token,
 		deviceID:           deviceID,
 		deviceIDFile:       *deviceIDFile,
@@ -179,78 +191,10 @@ func load() (*agent, error) {
 		frpcPath:           *frpcPath,
 		configPath:         *configPath,
 		statusPath:         *statusPath,
-		refresh:            refresh,
+		refresh:            min(refresh, local.offline/2),
 		maxActiveRelays:    maxActiveRelays,
-		httpClient:         &http.Client{Timeout: 15 * time.Second},
+		httpClient:         &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
-}
-
-func (a *agent) run(ctx context.Context) error {
-	var last []relayConfiguration
-	for ctx.Err() == nil {
-		if a.deviceID == "" {
-			if err := a.activate(ctx); err != nil {
-				slog.Warn("device activation failed", "error", err)
-				if !wait(ctx, 10*time.Second) {
-					break
-				}
-				continue
-			}
-		}
-		if err := a.reportIP(ctx); err != nil {
-			slog.Warn("public address report failed", "error", err)
-		}
-		current, err := a.fetch(ctx)
-		if err != nil {
-			slog.Warn("configuration fetch failed", "error", err)
-			if !wait(ctx, 5*time.Second) {
-				break
-			}
-			continue
-		}
-		processes, exits, err := a.startGroup(current)
-		if err != nil {
-			return err
-		}
-		last = cloneConfigurations(current)
-		slog.Info("tunnel clients started", "relays", len(processes))
-
-		ticker := time.NewTicker(a.refresh)
-		restart := false
-		for !restart {
-			select {
-			case <-ctx.Done():
-				ticker.Stop()
-				stopGroup(processes)
-				return ctx.Err()
-			case event := <-exits:
-				ticker.Stop()
-				slog.Warn("tunnel client exited", "relay", event.relay, "error", event.err)
-				stopGroup(processes)
-				restart = true
-			case <-ticker.C:
-				if err := a.reportIP(ctx); err != nil {
-					slog.Warn("public address report failed", "error", err)
-				}
-				updated, err := a.fetch(ctx)
-				if err != nil {
-					slog.Warn("configuration refresh failed", "error", err)
-					continue
-				}
-				if reflect.DeepEqual(updated, last) {
-					continue
-				}
-				ticker.Stop()
-				stopGroup(processes)
-				slog.Info("relay or route configuration changed; restarting tunnel clients")
-				restart = true
-			}
-		}
-		if !wait(ctx, 3*time.Second) {
-			break
-		}
-	}
-	return ctx.Err()
 }
 
 func (a *agent) activate(ctx context.Context) error {
@@ -274,8 +218,7 @@ func (a *agent) activate(ctx context.Context) error {
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		return fmt.Errorf("control plane activation returned HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("control plane activation returned HTTP %d", response.StatusCode)
 	}
 	var result struct {
 		DeviceID string `json:"device_id"`
@@ -335,18 +278,20 @@ func (a *agent) startGroup(configurations []relayConfiguration) ([]*managedProce
 	processes := make([]*managedProcess, 0, len(configurations))
 	for _, configuration := range configurations {
 		path := a.relayConfigPath(configuration.RelayNode, len(configurations))
-		if err := writePrivate(path, []byte(configuration.FRPCTOML)); err != nil {
+		if err := writeAtomic(path, []byte(configuration.FRPCTOML), false); err != nil {
 			stopGroup(processes)
 			return nil, nil, fmt.Errorf("write %s frpc configuration: %w", configuration.RelayNode, err)
 		}
 		cmd := exec.Command(a.frpcPath, "-c", path)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
+		// Keep secrets, policy and third-party diagnostics out of frpc's environment and syslog.
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "GOMAXPROCS=1"}
+		bindChild(cmd)
 		if err := cmd.Start(); err != nil {
+			_ = os.Remove(path)
 			stopGroup(processes)
 			return nil, nil, fmt.Errorf("start %s frpc: %w", configuration.RelayNode, err)
 		}
-		process := &managedProcess{relay: configuration.RelayNode, cmd: cmd, done: make(chan error, 1)}
+		process := &managedProcess{path: path, relay: configuration.RelayNode, cmd: cmd, done: make(chan error, 1)}
 		processes = append(processes, process)
 		go func(item *managedProcess) {
 			err := item.cmd.Wait()
@@ -417,7 +362,7 @@ func globalIPv6() string {
 	return ""
 }
 
-func (a *agent) fetch(ctx context.Context) ([]relayConfiguration, error) {
+func (a *agent) fetch(ctx context.Context) (*configuration, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, a.apiURL+"/v1/agent/config", nil)
 	if err != nil {
 		return nil, err
@@ -428,20 +373,27 @@ func (a *agent) fetch(ctx context.Context) ([]relayConfiguration, error) {
 		return nil, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusGone || response.StatusCode == http.StatusNotFound {
+		return nil, errRevoked
+	}
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		return nil, fmt.Errorf("control plane returned HTTP %d", response.StatusCode)
 	}
 	var result configuration
-	decoder := json.NewDecoder(io.LimitReader(response.Body, 2<<20))
-	if err := decoder.Decode(&result); err != nil {
+	const limit = 2 << 20
+	payload, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil {
 		return nil, err
+	}
+	if len(payload) > limit || json.Unmarshal(payload, &result) != nil || (result.DeviceID != "" && result.DeviceID != a.deviceID) {
+		return nil, errConfig
 	}
 	if len(result.RelayConfigs) == 0 && strings.TrimSpace(result.FRPCTOML) != "" {
 		result.RelayConfigs = []relayConfiguration{{RelayNode: "legacy", FRPCTOML: result.FRPCTOML}}
 	}
 	if len(result.RelayConfigs) == 0 || len(result.RelayConfigs) > 8 {
-		return nil, errors.New("control plane returned an invalid relay configuration count")
+		return nil, errConfig
 	}
 	seen := map[string]bool{}
 	for index := range result.RelayConfigs {
@@ -449,36 +401,16 @@ func (a *agent) fetch(ctx context.Context) ([]relayConfiguration, error) {
 		item.RelayNode = strings.TrimSpace(item.RelayNode)
 		item.ServerAddr = strings.TrimSpace(item.ServerAddr)
 		if !relayNamePattern.MatchString(item.RelayNode) || strings.TrimSpace(item.FRPCTOML) == "" || seen[item.RelayNode] {
-			return nil, errors.New("control plane returned an invalid relay configuration")
+			return nil, errConfig
 		}
 		seen[item.RelayNode] = true
-	}
-	if err := a.writeLocalStatus(result.Plan); err != nil {
-		slog.Warn("write local status failed", "error", err)
 	}
 	sort.Slice(result.RelayConfigs, func(i, j int) bool { return result.RelayConfigs[i].RelayNode < result.RelayConfigs[j].RelayNode })
 	if a.maxActiveRelays > 0 && len(result.RelayConfigs) > a.maxActiveRelays {
 		result.RelayConfigs = result.RelayConfigs[:a.maxActiveRelays]
 		slog.Info("constrained relay mode enabled", "active_relays", len(result.RelayConfigs))
 	}
-	return result.RelayConfigs, nil
-}
-
-func (a *agent) writeLocalStatus(plan *planStatus) error {
-	if strings.TrimSpace(a.statusPath) == "" {
-		return nil
-	}
-	payload, err := json.Marshal(localStatus{
-		DeviceID:  a.deviceID,
-		Online:    true,
-		Plan:      plan,
-		UpdatedAt: time.Now().UTC(),
-	})
-	if err != nil {
-		return err
-	}
-	payload = append(payload, '\n')
-	return writePrivate(a.statusPath, payload)
+	return &result, nil
 }
 
 func (a *agent) authorizeRequest(request *http.Request) {
@@ -488,13 +420,13 @@ func (a *agent) authorizeRequest(request *http.Request) {
 	}
 }
 
-func cloneConfigurations(input []relayConfiguration) []relayConfiguration {
-	output := make([]relayConfiguration, len(input))
-	copy(output, input)
-	return output
+func writePrivate(path string, content []byte) error {
+	return writeAtomic(path, content, true)
 }
 
-func writePrivate(path string, content []byte) error {
+// Identity files must survive reboots. Transient status and generated
+// configs only require an atomic rename, not a storage flush on every poll.
+func writeAtomic(path string, content []byte, durable bool) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -512,9 +444,11 @@ func writePrivate(path string, content []byte) error {
 		temporary.Close()
 		return err
 	}
-	if err := temporary.Sync(); err != nil {
-		temporary.Close()
-		return err
+	if durable {
+		if err := temporary.Sync(); err != nil {
+			temporary.Close()
+			return err
+		}
 	}
 	if err := temporary.Close(); err != nil {
 		return err
@@ -529,6 +463,7 @@ func stopGroup(processes []*managedProcess) {
 		go func(item *managedProcess) {
 			defer group.Done()
 			stopProcess(item.cmd, item.done)
+			_ = os.Remove(item.path)
 		}(process)
 	}
 	group.Wait()
@@ -538,25 +473,9 @@ func stopProcess(cmd *exec.Cmd, done <-chan error) {
 	if cmd.Process == nil {
 		return
 	}
-	_ = cmd.Process.Signal(os.Interrupt)
-	select {
-	case <-done:
-		return
-	case <-time.After(5 * time.Second):
-		_ = cmd.Process.Kill()
-		<-done
-	}
-}
-
-func wait(ctx context.Context, duration time.Duration) bool {
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
+	// End existing connections immediately on revocation.
+	_ = cmd.Process.Kill()
+	<-done
 }
 
 func value(key, fallback string) string {
